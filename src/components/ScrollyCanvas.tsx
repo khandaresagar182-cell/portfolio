@@ -3,15 +3,16 @@
 import { useRef, useEffect, useState, useCallback } from "react";
 
 const FRAME_COUNT = 63;
-const LERP_FACTOR = 0.08; // Lower = smoother but slower catch-up (0.05-0.12 range)
+const LERP_SPEED = 10; // Units per second — snappy catch-up for responsive feel
 
 function getFramePath(index: number): string {
   const padded = index.toString().padStart(2, "0");
   return `/sequence/frame_${padded}_delay-0.066s.png`;
 }
 
-function lerp(start: number, end: number, factor: number): number {
-  return start + (end - start) * factor;
+// Delta-time-aware exponential lerp — frame-rate independent
+function damp(current: number, target: number, speed: number, dt: number): number {
+  return current + (target - current) * (1 - Math.exp(-speed * dt));
 }
 
 interface OverlaySectionData {
@@ -84,7 +85,7 @@ function getTranslateY(progress: number, range: [number, number]): number {
 export default function ScrollytellingHero() {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const imagesRef = useRef<HTMLImageElement[]>([]);
+  const imagesRef = useRef<(HTMLImageElement | ImageBitmap)[]>([]);
   const currentFrameRef = useRef<number>(-1);
   const [loaded, setLoaded] = useState(false);
   const [smoothProgress, setSmoothProgress] = useState(0);
@@ -94,60 +95,128 @@ export default function ScrollytellingHero() {
   const targetProgressRef = useRef(0);
   const currentProgressRef = useRef(0);
   const animatingRef = useRef(false);
+  const lastTimeRef = useRef(0);
+  const dprRef = useRef(1);
 
-  const drawFrame = useCallback((frameIndex: number) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+  // Draw a single frame to canvas with cover-fit scaling
+  const drawImageToCanvas = useCallback(
+    (
+      ctx: CanvasRenderingContext2D,
+      img: HTMLImageElement | ImageBitmap,
+      cw: number,
+      ch: number
+    ) => {
+      const iw = img instanceof ImageBitmap ? img.width : img.naturalWidth;
+      const ih = img instanceof ImageBitmap ? img.height : img.naturalHeight;
+      if (!iw || !ih) return;
 
-    const img = imagesRef.current[frameIndex];
-    if (!img || !img.complete || !img.naturalWidth) return;
+      const scale = Math.max(cw / iw, ch / ih);
+      const dw = iw * scale;
+      const dh = ih * scale;
+      const dx = (cw - dw) / 2;
+      const dy = (ch - dh) / 2;
 
-    if (currentFrameRef.current === frameIndex) return;
-    currentFrameRef.current = frameIndex;
+      ctx.drawImage(img, dx, dy, dw, dh);
+    },
+    []
+  );
 
-    const cw = canvas.width;
-    const ch = canvas.height;
-    const iw = img.naturalWidth;
-    const ih = img.naturalHeight;
+  // Draw a single crisp frame (no blending — lerp already gives smoothness)
+  const drawFrame = useCallback(
+    (frameIndex: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext("2d", { alpha: false });
+      if (!ctx) return;
 
-    const scale = Math.max(cw / iw, ch / ih);
-    const dw = iw * scale;
-    const dh = ih * scale;
-    const dx = (cw - dw) / 2;
-    const dy = (ch - dh) / 2;
+      const clampedIndex = Math.max(0, Math.min(FRAME_COUNT - 1, Math.round(frameIndex)));
 
-    ctx.clearRect(0, 0, cw, ch);
-    ctx.drawImage(img, dx, dy, dw, dh);
-  }, []);
+      // Skip if we already drew this frame
+      if (currentFrameRef.current === clampedIndex) return;
+      currentFrameRef.current = clampedIndex;
 
+      const img = imagesRef.current[clampedIndex];
+      if (!img) return;
+
+      const isReady =
+        img instanceof ImageBitmap ||
+        (img instanceof HTMLImageElement && img.complete && img.naturalWidth > 0);
+      if (!isReady) return;
+
+      const cw = canvas.width;
+      const ch = canvas.height;
+
+      // Fill background then draw frame
+      ctx.fillStyle = "#0c0e2b";
+      ctx.fillRect(0, 0, cw, ch);
+      ctx.globalAlpha = 1;
+      drawImageToCanvas(ctx, img, cw, ch);
+    },
+    [drawImageToCanvas]
+  );
+
+  // Resize canvas accounting for device pixel ratio
   const resizeCanvas = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.width = window.innerWidth;
-    canvas.height = window.innerHeight;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2); // Cap at 2x to avoid perf issues on 3x screens
+    dprRef.current = dpr;
+
+    const w = window.innerWidth;
+    const h = window.innerHeight;
+
+    canvas.width = w * dpr;
+    canvas.height = h * dpr;
+    canvas.style.width = `${w}px`;
+    canvas.style.height = `${h}px`;
+
+    // Reset cached frame so next draw actually renders
     currentFrameRef.current = -1;
   }, []);
 
-  // Preload all images
+  // Preload all images, then upgrade to ImageBitmap for faster GPU drawing
   useEffect(() => {
     const images: HTMLImageElement[] = [];
     let count = 0;
+
+    const onAllLoaded = () => {
+      // Try to upgrade to ImageBitmap for faster canvas drawing
+      if (typeof createImageBitmap !== "undefined") {
+        const bitmapPromises = images.map((img) => {
+          if (img.complete && img.naturalWidth > 0) {
+            return createImageBitmap(img).catch(() => img);
+          }
+          return Promise.resolve(img);
+        });
+
+        Promise.all(bitmapPromises).then((bitmaps) => {
+          imagesRef.current = bitmaps;
+          setLoaded(true);
+        });
+      } else {
+        imagesRef.current = images;
+        setLoaded(true);
+      }
+    };
+
     for (let i = 0; i < FRAME_COUNT; i++) {
       const img = new Image();
+      img.decoding = "async";
       img.src = getFramePath(i);
       img.onload = () => {
         count++;
-        if (count === FRAME_COUNT) setLoaded(true);
+        if (count === FRAME_COUNT) onAllLoaded();
       };
       img.onerror = () => {
         console.warn(`Failed to load frame ${i}`);
         count++;
-        if (count === FRAME_COUNT) setLoaded(true);
+        if (count === FRAME_COUNT) onAllLoaded();
       };
       images.push(img);
     }
+
+    // Also store raw images so drawing can start before bitmap conversion
     imagesRef.current = images;
   }, []);
 
@@ -174,31 +243,33 @@ export default function ScrollytellingHero() {
     }
   }, [loaded, drawFrame, resizeCanvas]);
 
-  // Continuous lerp animation loop — this is what makes it SMOOTH
+  // Continuous animation loop — delta-time aware lerp for frame-rate independence
   useEffect(() => {
     if (!loaded) return;
 
-    const animate = () => {
+    const animate = (timestamp: number) => {
+      // Calculate delta time in seconds
+      const dt = lastTimeRef.current
+        ? Math.min((timestamp - lastTimeRef.current) / 1000, 0.1) // Cap at 100ms to handle tab switches
+        : 0.016; // Assume 60fps for first frame
+      lastTimeRef.current = timestamp;
+
       const current = currentProgressRef.current;
       const target = targetProgressRef.current;
 
-      // Lerp toward target
-      const smoothed = lerp(current, target, LERP_FACTOR);
+      // Delta-time-aware exponential damping (frame-rate independent!)
+      const smoothed = damp(current, target, LERP_SPEED, dt);
 
-      // Snap if very close (avoid infinite tiny updates)
-      const final =
-        Math.abs(smoothed - target) < 0.0005 ? target : smoothed;
+      // Snap if very close
+      const final = Math.abs(smoothed - target) < 0.0003 ? target : smoothed;
 
       currentProgressRef.current = final;
 
-      // Update canvas frame
-      const frameIndex = Math.min(
-        FRAME_COUNT - 1,
-        Math.floor(final * FRAME_COUNT)
-      );
+      // Draw the nearest crisp frame
+      const frameIndex = Math.min(FRAME_COUNT - 1, Math.floor(final * FRAME_COUNT));
       drawFrame(frameIndex);
 
-      // Update React state for overlay (throttled to avoid excessive re-renders)
+      // Update overlay text at full framerate for smooth fades
       setSmoothProgress(final);
 
       // Keep looping if not at target
@@ -210,15 +281,15 @@ export default function ScrollytellingHero() {
       }
     };
 
-    // Start the loop
     const kickstart = () => {
       if (!animatingRef.current) {
         animatingRef.current = true;
+        lastTimeRef.current = 0; // Reset so first frame gets a reasonable dt
         requestAnimationFrame(animate);
       }
     };
 
-    // Scroll handler — just sets the TARGET, lerp loop does the actual smoothing
+    // Scroll handler — ONLY sets target, the animation loop does all the work
     const onScroll = () => {
       const container = containerRef.current;
       if (!container) return;
@@ -267,9 +338,11 @@ export default function ScrollytellingHero() {
           pointerEvents: "none",
           opacity: isInView ? 1 : 0,
           transition: "opacity 0.4s ease-out",
+          willChange: "opacity",
+          contain: "layout style paint",
         }}
       >
-        {/* Canvas */}
+        {/* Canvas — GPU-composited layer */}
         <canvas
           ref={canvasRef}
           style={{
@@ -280,6 +353,8 @@ export default function ScrollytellingHero() {
             height: "100%",
             background: "#0c0e2b",
             display: "block",
+            willChange: "contents",
+            imageRendering: "auto",
           }}
         />
 
@@ -371,6 +446,7 @@ export default function ScrollytellingHero() {
                   0.96 + opacity * 0.04
                 })`,
                 willChange: "transform, opacity",
+                backfaceVisibility: "hidden",
                 ...alignStyles,
               }}
             >

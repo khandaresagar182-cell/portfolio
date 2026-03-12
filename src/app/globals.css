@@ -28,6 +28,27 @@ body {
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   overflow-x: clip;
+  text-rendering: optimizeLegibility;
+}
+
+/* Force GPU composited layer for fixed canvas container */
+canvas {
+  transform: translateZ(0);
+  backface-visibility: hidden;
+}
+
+/* Reduce layout recalculation on scroll runway */
+[style*="height: 500vh"] {
+  contain: strict;
+}
+
+/* Respect user's reduced motion preference */
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
 
 ::selection {
